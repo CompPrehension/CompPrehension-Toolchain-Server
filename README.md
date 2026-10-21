@@ -84,6 +84,10 @@ an external timeout (reverse proxy / client-side) plus a watchdog restart in fro
 
 ## Build
 
+When building these LOQI operations from sibling checkouts, first run `mvn install` in the updated
+`its_DomainModel` checkout, then build this server. This includes the empty-domain parser and
+enum serialization/subtraction fixes in the server's bundled dependency.
+
 ```bash
 mvn -DskipTests package
 ```
@@ -235,8 +239,43 @@ You may include other relative paths too; only the names the toolchains look for
 | `decompile-tree` | Decompile a decision tree XML → LOQI/TPG (experimental) |
 | `dict-to-loqi` | Build a domain from CSV dictionaries + `domain.ttl`, emit LOQI |
 | `validate-domain-loqi` | Validate an extra domain LOQI merged into a model |
+| `merge-domain-loqi` | Merge two domain LOQI files using `DomainModel.addMerge` |
+| `subtract-domain-loqi` | Subtract the right domain LOQI from the left using `DomainModel.subtract` |
 | `domain-to-rdf` | Build a concrete domain and write it as RDF Turtle |
 | `rdf-to-domain-loqi` | Fill a concrete domain from RDF TTL and emit LOQI |
+
+Both binary LOQI operations take required `leftLoqi` and `rightLoqi` FileSource payloads and return
+`{"loqi": "..."}`. They work directly on two files, without a DomainSolvingModel directory.
+Compatible definitions are merged; incompatible merge definitions or conflicting property values
+produce a tool error. For overlapping metadata keys, merge keeps the right operand's value.
+Subtraction removes content from matching definitions, deleting definitions when they become empty,
+according to the library's structural subtraction rules. References are not removed transitively.
+For the same object, subtracting `x = 2; y = 5; next(c);` from `x = 1; y = 5; next(b);`
+leaves `x = 1; next(b);`. The object is removed only when its properties, links, and metadata
+are all empty. Merge adds new links without duplicating structurally identical links;
+link comparisons include their parameter values.
+Partial models are allowed by default; `validate: true` also checks the **result** for completeness.
+Empty LOQI content represents an empty model, including the result of subtracting a model from itself.
+Optional `separateMetadata` and `separateClassPropertyValues` control LOQI output sections.
+
+Example request to `POST /rpc/domain`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "subtract-domain-loqi",
+  "params": {
+    "leftLoqi": {"text": "class Thing\nobj a : Thing"},
+    "rightLoqi": {"text": "class Thing"}
+  }
+}
+```
+
+The result contains `obj a : Thing` without the class declaration. Set `validate: true` to reject
+this incomplete result. The same methods are available over MCP as
+`domain__merge-domain-loqi` and `domain__subtract-domain-loqi`; their schemas and OpenRPC docs
+are generated from the method registry.
 
 ### `/rpc/reasoner` (its_Reasoner)
 

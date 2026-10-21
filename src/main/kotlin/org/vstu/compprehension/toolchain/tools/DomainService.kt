@@ -56,6 +56,18 @@ object DomainService {
             discoverTree(),
             dictToLoqi(),
             validateDomainLoqi(),
+            domainLoqiOperation(
+                "merge-domain-loqi",
+                "Merge two domain LOQI files",
+                "Merges rightLoqi into leftLoqi using DomainModel.addMerge. Incompatible definitions fail.",
+                DomainModel::addMerge,
+            ),
+            domainLoqiOperation(
+                "subtract-domain-loqi",
+                "Subtract one domain LOQI file from another",
+                "Subtracts rightLoqi from leftLoqi using DomainModel.subtract. Matching definitions are removed when empty; non-matching definitions are retained.",
+                DomainModel::subtract,
+            ),
             domainToRdf(),
             rdfToDomainLoqi(),
         ),
@@ -346,6 +358,37 @@ object DomainService {
                 put("mergedLoqi", StringWriter().also { DomainLoqiWriter.saveDomain(merged, it) }.toString())
             }
         }
+    }
+
+    // ------------------------------------------------------------------ merge/subtract-domain-loqi
+
+    private fun domainLoqiOperation(
+        name: String,
+        summary: String,
+        description: String,
+        operation: (DomainModel, DomainModel) -> Unit,
+    ) = RpcMethod(
+        name = name,
+        summary = summary,
+        description = "$description Partial models are allowed unless validate is true.",
+        params = listOf(
+            ParamDoc("leftLoqi", "Left domain LOQI operand.", true, Schemas.fileSource()),
+            ParamDoc("rightLoqi", "Domain LOQI to merge into or subtract from the left operand.", true, Schemas.fileSource()),
+            ParamDoc("validate", "Also check the result for completeness.", false, Schemas.boolean(false)),
+            ParamDoc("separateMetadata", "Emit metadata in separate LOQI sections.", false, Schemas.boolean(false)),
+            ParamDoc("separateClassPropertyValues", "Emit class property values in separate LOQI sections.", false, Schemas.boolean(false)),
+        ),
+        result = ResultDoc("result", "The resulting LOQI string.", Schemas.objectSchema(mapOf("loqi" to Schemas.string()))),
+    ) { call ->
+        val leftLoqi = call.workspace.resolveText(call.params.child("leftLoqi"), "leftLoqi")
+        val rightLoqi = call.workspace.resolveText(call.params.child("rightLoqi"), "rightLoqi")
+        val left = StringReader(leftLoqi).use(DomainLoqiBuilder::buildDomain)
+        val right = StringReader(rightLoqi).use(DomainLoqiBuilder::buildDomain)
+        operation(left, right)
+        left.validateAndThrowInvalid()
+        if (call.params.boolOr("validate", false)) left.validateAndThrow()
+        val loqi = StringWriter().also { DomainLoqiWriter.saveDomain(left, it, loqiWriteOptions(call)) }.toString()
+        mapOf("loqi" to loqi)
     }
 
     // ------------------------------------------------------------------ domain-to-rdf
