@@ -122,7 +122,7 @@ This produces the runnable fat JAR `target/compph-toolchain-server-<version>.jar
 ## Run
 
 ```bash
-java -jar target/compph-toolchain-server-0.1.0.jar [PORT]
+java -jar target/compph-toolchain-server-0.2.0.jar [PORT]
 ```
 
 Configuration comes from process environment variables and/or a `.env` file in the working directory
