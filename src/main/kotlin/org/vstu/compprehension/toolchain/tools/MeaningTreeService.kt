@@ -45,13 +45,20 @@ import java.nio.file.Path
 /**
  * Wraps the `meaning_tree` CLI as JSON-RPC methods (translate, generate, list-langs, node-hierarchy).
  *
- * meaning_tree relies on process-global node/token id counters ([Node.setupId], [Token.setupId]),
- * so translate/generate are serialized under [mtLock] to keep ids deterministic. Other tools still
- * run concurrently.
+ * meaning_tree numbers nodes and tokens from counters that are process-global by default
+ * ([Node.setupId], [Token.setupId]). Every translate/generate call opens its own per-thread counter
+ * scope ([withIsolatedIds]), so concurrent calls run in parallel and still get deterministic ids.
  */
 object MeaningTreeService {
 
-    private val mtLock = Any()
+    init {
+        // The tokenizers build static operator-token tables on class load, and every token takes an id.
+        // Loading them here, outside any request's id scope, keeps those ids out of the first request:
+        // otherwise its token ids would start later than in every following request.
+        for (tokenizer in listOf("JavaTokenizer", "PythonTokenizer", "CppTokenizer")) {
+            runCatching { Class.forName("org.vstu.meaningtree.languages.$tokenizer", true, javaClass.classLoader) }
+        }
+    }
 
     private val translators: Map<String, Class<out LanguageTranslator>> get() = Main.translators
 
@@ -94,7 +101,7 @@ object MeaningTreeService {
         ),
         result = ResultDoc("result", "kind (code|serialized|tokens|sourceMap), format and the output string.", operationResultSchema()),
     ) { call ->
-        synchronized(mtLock) { runTranslate(call) }
+        withIsolatedIds { runTranslate(call) }
     }
 
     private fun runTranslate(call: RpcCall): Map<String, Any?> {
@@ -191,7 +198,7 @@ object MeaningTreeService {
         ),
         result = ResultDoc("result", "kind, format and the output string.", operationResultSchema()),
     ) { call ->
-        synchronized(mtLock) { runGenerate(call) }
+        withIsolatedIds { runGenerate(call) }
     }
 
     private fun runGenerate(call: RpcCall): Map<String, Any?> {
@@ -278,6 +285,22 @@ object MeaningTreeService {
     }
 
     // ------------------------------------------------------------------ serializers / helpers
+
+    /**
+     * Runs [block] with node and token counters private to the current thread, both starting at 0.
+     * `setupId` calls inside [block] (e.g. `startNodeId`) act on these private counters. The scopes are
+     * always closed, so the next call on the same pool thread starts clean.
+     */
+    private inline fun <T> withIsolatedIds(block: () -> T): T {
+        Node.enterThreadIdScope(0)
+        Token.enterThreadIdScope(0)
+        try {
+            return block()
+        } finally {
+            Token.exitThreadIdScope()
+            Node.exitThreadIdScope()
+        }
+    }
 
     private fun serializeOrFail(node: Serializable, format: String, pretty: Boolean): String =
         serialize(node, format, pretty)
