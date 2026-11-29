@@ -35,6 +35,7 @@ import org.vstu.compprehension.toolchain.textOrNull
 import java.io.StringReader
 import java.io.StringWriter
 import java.nio.file.Path
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Wraps the `its_DomainModel` CLI (`domain-cli`) as JSON-RPC methods. Each method mirrors a CLI
@@ -42,8 +43,11 @@ import java.nio.file.Path
  */
 object DomainService {
 
-    /** Guards the global mutable flag [DecisionTreeXMLWriter.SHOULD_USE_CDATA_EXPRESSIONS]. */
-    private val cdataLock = Any()
+    /**
+     * Guards the global mutable flag [DecisionTreeXMLWriter.SHOULD_USE_CDATA_EXPRESSIONS]. Interruptible,
+     * so a call waiting for it can still be abandoned after its TTL.
+     */
+    private val cdataLock = ReentrantLock()
 
     fun module(): ToolModule = ToolModule(
         route = "/rpc/domain",
@@ -130,7 +134,8 @@ object DomainService {
         val validatedFor = validateTreeIfRequested(call, decisionTree)
         val useCData = call.params.boolOr("useCDataExpressions", false)
 
-        val xml = synchronized(cdataLock) {
+        cdataLock.lockInterruptibly()
+        val xml = try {
             val previous = DecisionTreeXMLWriter.SHOULD_USE_CDATA_EXPRESSIONS
             DecisionTreeXMLWriter.SHOULD_USE_CDATA_EXPRESSIONS = useCData
             try {
@@ -138,6 +143,8 @@ object DomainService {
             } finally {
                 DecisionTreeXMLWriter.SHOULD_USE_CDATA_EXPRESSIONS = previous
             }
+        } finally {
+            cdataLock.unlock()
         }
         buildMap<String, Any?> {
             put("xml", xml)

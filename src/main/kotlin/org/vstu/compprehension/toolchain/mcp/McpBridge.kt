@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.NullNode
 import org.vstu.compprehension.toolchain.Json
 import org.vstu.compprehension.toolchain.textOrNull
+import org.vstu.compprehension.toolchain.rpc.CallContext
 import org.vstu.compprehension.toolchain.rpc.Dispatcher
 import org.vstu.compprehension.toolchain.rpc.RpcError
 import org.vstu.compprehension.toolchain.rpc.RpcErrorCodes
@@ -33,14 +34,14 @@ class McpBridge(
     private val serverName: String,
     private val version: String,
 ) {
-    /** Insertion-ordered map of MCP tool name -> backing method. Order drives `tools/list`. */
-    private val tools: Map<String, RpcMethod> = buildMap {
+    /** Insertion-ordered map of MCP tool name -> (module, backing method). Order drives `tools/list`. */
+    private val tools: Map<String, Pair<ToolModule, RpcMethod>> = buildMap {
         for (module in modules) {
             val moduleId = module.route.removePrefix("/rpc/")
             for (method in module.methods) {
                 val name = "${moduleId}__${method.name}"
                 require(name.matches(TOOL_NAME_PATTERN)) { "MCP tool name not client-safe: '$name'" }
-                put(name, method)
+                put(name, module to method)
             }
         }
     }
@@ -51,7 +52,7 @@ class McpBridge(
      * Handles one MCP JSON-RPC message. Returns the object to serialize back, or `null` when the
      * message was a notification (no response body warranted).
      */
-    fun handle(body: JsonNode): Any? {
+    fun handle(body: JsonNode, call: CallContext): Any? {
         if (!body.isObject) {
             return RpcResponse.failure(
                 NullNode.instance,
@@ -70,7 +71,7 @@ class McpBridge(
                 "initialize" -> reply(id, isNotification, initialize(params))
                 "ping" -> reply(id, isNotification, emptyMap<String, Any?>())
                 "tools/list" -> reply(id, isNotification, toolsList())
-                "tools/call" -> reply(id, isNotification, toolsCall(params))
+                "tools/call" -> reply(id, isNotification, toolsCall(params, call))
                 else ->
                     // Unknown notifications (e.g. notifications/initialized, notifications/cancelled)
                     // are silently accepted; unknown requests get a proper method-not-found error.
@@ -101,7 +102,7 @@ class McpBridge(
     }
 
     private fun toolsList(): Map<String, Any?> =
-        mapOf("tools" to tools.map { (name, method) -> toolDescriptor(name, method) })
+        mapOf("tools" to tools.map { (name, entry) -> toolDescriptor(name, entry.second) })
 
     private fun toolDescriptor(name: String, method: RpcMethod): Map<String, Any?> = buildMap {
         put("name", name)
@@ -111,14 +112,14 @@ class McpBridge(
         if (method.result.schema["type"] == "object") put("outputSchema", method.result.schema)
     }
 
-    private fun toolsCall(params: JsonNode?): Map<String, Any?> {
+    private fun toolsCall(params: JsonNode?, call: CallContext): Map<String, Any?> {
         val name = params.textOrNull("name")
             ?: throw RpcException(RpcErrorCodes.INVALID_PARAMS, "tools/call requires a 'name'")
-        val method = tools[name]
+        val (module, method) = tools[name]
             ?: throw RpcException(RpcErrorCodes.METHOD_NOT_FOUND, "Unknown tool '$name'. Known: ${tools.keys.sorted()}")
         val arguments = params?.get("arguments")
         return try {
-            successResult(Dispatcher.invoke(method, arguments, emptyMap()))
+            successResult(Dispatcher.invoke(module, method, arguments, emptyMap(), call))
         } catch (e: RpcException) {
             // Per MCP convention, tool execution failures are reported in-band (isError) rather than
             // as a JSON-RPC protocol error, so the agent can read and recover from the message.

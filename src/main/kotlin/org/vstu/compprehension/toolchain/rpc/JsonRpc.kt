@@ -20,6 +20,12 @@ object RpcErrorCodes {
 
     /** Client sent a {"path":"..."} FileSource/DirSource but LOCAL_FILES_DISCOVERY is disabled. */
     const val LOCAL_FILES_DISABLED = -32002
+
+    /** The tool call did not finish within its time limit (TTL). */
+    const val TIMEOUT = -32003
+
+    /** No free execution slot (route or client limit reached) within the queue wait. */
+    const val BUSY = -32004
 }
 
 /** A JSON-RPC error object. */

@@ -317,11 +317,19 @@ object ReasonerService {
         return model.getMergedTagDomain(tag)
     }
 
+    /**
+     * Always returns an *enabled* control: only an enabled [ReasoningControl] checks thread interruption,
+     * which is how the server's request TTL stops a runaway reasoning call. Without a client time limit
+     * the deadline is set far beyond any server TTL, so in practice only interruption ends the call.
+     */
     private fun parseControl(timeLimitSeconds: Long?): ReasoningControl {
-        if (timeLimitSeconds == null) return ReasoningControl.NONE
+        if (timeLimitSeconds == null) return ReasoningControl.withTimeLimitSeconds(INTERRUPT_ONLY_LIMIT_SECONDS)
         if (timeLimitSeconds <= 0) invalidParams("timeLimitSeconds must be positive")
         return ReasoningControl.withTimeLimitSeconds(timeLimitSeconds)
     }
+
+    /** 30 days: effectively "no deadline", while keeping the control's interruption checks on. */
+    private const val INTERRUPT_ONLY_LIMIT_SECONDS = 30L * 24 * 60 * 60
 
     private fun objectLoqiText(objectRef: its.model.definition.types.Obj, domainModel: DomainModel): String {
         val objectDef = objectRef.findInOrUnknown(domainModel)

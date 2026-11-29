@@ -13,18 +13,32 @@ import java.io.StringWriter
  */
 object Dispatcher {
 
-    fun handle(module: ToolModule, body: JsonNode, parts: Map<String, ByteArray>): Any? {
+    /** Executes every tool call; replaced at start-up with one built from the configured [Limits]. */
+    @Volatile
+    var supervisor: Supervisor = Supervisor(Limits())
+
+    /** Maximum number of requests in one JSON-RPC batch array. */
+    @Volatile
+    var maxBatchSize: Int = 100
+
+    fun handle(module: ToolModule, body: JsonNode, parts: Map<String, ByteArray>, call: CallContext): Any? {
         if (body.isArray) {
             if (body.isEmpty) {
                 return RpcResponse.failure(NullNode.instance, RpcError(RpcErrorCodes.INVALID_REQUEST, "Empty batch"))
             }
-            val responses = body.mapNotNull { handleSingle(module, it, parts) }
+            if (body.size() > maxBatchSize) {
+                return RpcResponse.failure(
+                    NullNode.instance,
+                    RpcError(RpcErrorCodes.INVALID_REQUEST, "Batch too large: ${body.size()} requests (limit $maxBatchSize)"),
+                )
+            }
+            val responses = body.mapNotNull { handleSingle(module, it, parts, call) }
             return responses.ifEmpty { null }
         }
-        return handleSingle(module, body, parts)
+        return handleSingle(module, body, parts, call)
     }
 
-    private fun handleSingle(module: ToolModule, node: JsonNode, parts: Map<String, ByteArray>): RpcResponse? {
+    private fun handleSingle(module: ToolModule, node: JsonNode, parts: Map<String, ByteArray>, call: CallContext): RpcResponse? {
         val isNotification = node.isObject && !node.has("id")
         val idNode: JsonNode = if (node.isObject && node.has("id")) node.get("id") else NullNode.instance
         try {
@@ -44,7 +58,7 @@ object Dispatcher {
                     "Unknown method '$method' on route '${module.route}'. Known: ${module.methodsByName.keys.sorted()}"
                 )
 
-            val result = invoke(rpcMethod, node.get("params"), parts)
+            val result = invoke(module, rpcMethod, node.get("params"), parts, call)
             return if (isNotification) null else RpcResponse.success(idNode, result)
         } catch (e: RpcException) {
             return if (isNotification) null else RpcResponse.failure(idNode, e.error)
@@ -52,13 +66,17 @@ object Dispatcher {
     }
 
     /**
-     * Runs one method's handler inside a fresh [FileWorkspace] and returns its result. Any handler
-     * exception is normalized into an [RpcException] carrying [toolError] diagnostics, so every
-     * caller (JSON-RPC dispatch and the MCP bridge) reports failures identically.
+     * Runs one method's handler on the [supervisor]'s worker pool, inside a fresh [FileWorkspace], and
+     * returns its result. The workspace is created and closed by the worker itself, so a call abandoned
+     * after its TTL keeps its temporary files until it really stops. Any handler exception is normalized
+     * into an [RpcException] carrying [toolError] diagnostics, so every caller (JSON-RPC dispatch and the
+     * MCP bridge) reports failures identically.
      */
-    fun invoke(method: RpcMethod, params: JsonNode?, parts: Map<String, ByteArray>): Any? =
+    fun invoke(module: ToolModule, method: RpcMethod, params: JsonNode?, parts: Map<String, ByteArray>, call: CallContext): Any? =
         try {
-            FileWorkspace(parts).use { ws -> method.handler(RpcCall(params, ws)) }
+            supervisor.run(module.route, method.name, call) {
+                FileWorkspace(parts).use { ws -> method.handler(RpcCall(params, ws)) }
+            }
         } catch (e: RpcException) {
             throw e
         } catch (e: Exception) {

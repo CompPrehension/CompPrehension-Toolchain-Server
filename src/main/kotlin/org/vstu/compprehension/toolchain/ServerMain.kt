@@ -4,18 +4,23 @@ import com.fasterxml.jackson.databind.node.NullNode
 import io.javalin.Javalin
 import io.javalin.compression.CompressionStrategy
 import io.javalin.compression.Gzip
+import io.javalin.config.SizeUnit
 import io.javalin.http.Context
 import org.vstu.compprehension.toolchain.docs.HtmlDocs
 import org.vstu.compprehension.toolchain.docs.OpenRpc
 import org.vstu.compprehension.toolchain.mcp.McpBridge
+import org.vstu.compprehension.toolchain.rpc.CallContext
 import org.vstu.compprehension.toolchain.rpc.Dispatcher
+import org.vstu.compprehension.toolchain.rpc.Limits
 import org.vstu.compprehension.toolchain.rpc.RpcError
 import org.vstu.compprehension.toolchain.rpc.RpcErrorCodes
 import org.vstu.compprehension.toolchain.rpc.RpcResponse
+import org.vstu.compprehension.toolchain.rpc.Supervisor
 import org.vstu.compprehension.toolchain.rpc.ToolModule
 import org.vstu.compprehension.toolchain.tools.DomainService
 import org.vstu.compprehension.toolchain.tools.MeaningTreeService
 import org.vstu.compprehension.toolchain.tools.ReasonerService
+import java.time.Duration
 
 const val SERVER_NAME = "compph-toolchain-server"
 const val SERVER_VERSION = "0.1.0"
@@ -26,11 +31,29 @@ private val MODULES: List<ToolModule> = listOf(
     MeaningTreeService.module(),
 )
 
-/** Health / self-description payload built from the tool registry ([MODULES]). */
-private fun healthPayload(): Map<String, Any?> = mapOf(
-    "status" to "ok",
+/**
+ * Health / self-description payload built from the tool registry ([MODULES]) and the live execution
+ * counters. The status is `degraded` while any abandoned (timed-out but still running) call exists.
+ */
+private fun healthPayload(supervisor: Supervisor): Map<String, Any?> = mapOf(
+    "status" to if (supervisor.zombies() > 0) "degraded" else "ok",
     "server" to SERVER_NAME,
     "version" to SERVER_VERSION,
+    "execution" to mapOf(
+        "limits" to with(supervisor.limits) {
+            mapOf(
+                "requestTtlMs" to defaultTtl.toMillis(),
+                "requestTtlMaxMs" to maxTtl.toMillis(),
+                "maxConcurrentPerRoute" to maxConcurrentPerRoute,
+                "maxConcurrentPerClient" to maxConcurrentPerClient,
+                "queueWaitMs" to queueWait.toMillis(),
+                "maxBatchSize" to Dispatcher.maxBatchSize,
+            )
+        },
+        "zombies" to supervisor.zombies(),
+        "activeClients" to supervisor.activeClients(),
+        "routes" to supervisor.stats(),
+    ),
     "tools" to MODULES.map { module ->
         mapOf(
             "name" to module.title,
@@ -44,15 +67,65 @@ private fun healthPayload(): Map<String, Any?> = mapOf(
 
 private val TRUTHY = setOf("true", "1", "yes", "on")
 
+/** Reads a numeric setting; fails start-up with a clear message instead of silently using a default. */
+private fun envLong(key: String, default: Long, min: Long): Long {
+    val raw = Env[key]?.trim()?.takeIf { it.isNotEmpty() } ?: return default
+    val value = raw.toLongOrNull() ?: error("$key must be an integer, got '$raw'")
+    require(value >= min) { "$key must be >= $min, got $value" }
+    return value
+}
+
+private fun envInt(key: String, default: Int, min: Int): Int {
+    val value = envLong(key, default.toLong(), min.toLong())
+    require(value <= Int.MAX_VALUE) { "$key is too large: $value" }
+    return value.toInt()
+}
+
+private fun limitsFromEnv(): Limits {
+    val defaults = Limits()
+    return Limits(
+        defaultTtl = Duration.ofMillis(envLong("REQUEST_TTL_MS", defaults.defaultTtl.toMillis(), 1)),
+        maxTtl = Duration.ofMillis(envLong("REQUEST_TTL_MAX_MS", defaults.maxTtl.toMillis(), 1)),
+        maxConcurrentPerRoute = envInt("MAX_CONCURRENT_PER_ROUTE", defaults.maxConcurrentPerRoute, 1),
+        maxConcurrentPerClient = envInt("MAX_CONCURRENT_PER_CLIENT", defaults.maxConcurrentPerClient, 0),
+        queueWait = Duration.ofMillis(envLong("QUEUE_WAIT_MS", defaults.queueWait.toMillis(), 0)),
+    )
+}
+
+/** Longest accepted `X-Client-Id`; longer values are truncated. */
+private const val MAX_CLIENT_ID_LENGTH = 128
+
+/**
+ * Builds the execution context of one HTTP request. The client key is the self-declared `X-Client-Id`
+ * header (fairness between cooperating clients, not security), falling back to the remote IP. Several
+ * agents on one machine share an IP, so they should send distinct `X-Client-Id`s when the per-client
+ * quota is enabled. The TTL comes from an optional `X-Request-Timeout` header in milliseconds, capped
+ * by the server maximum.
+ */
+private fun callContext(ctx: Context, limits: Limits): CallContext {
+    val clientId = ctx.header("X-Client-Id")?.trim()?.take(MAX_CLIENT_ID_LENGTH)?.takeIf { it.isNotEmpty() }
+    val client = clientId?.let { "id:$it" } ?: "ip:${ctx.ip()}"
+    val requestedTtl = ctx.header("X-Request-Timeout")?.trim()?.toLongOrNull()
+    return CallContext(client, limits.effectiveTtl(requestedTtl))
+}
+
 fun main(args: Array<String>) {
     val host = Env["HOST"] ?: "0.0.0.0"
     val port = (args.firstOrNull() ?: Env["PORT"])?.toIntOrNull() ?: 8080
     Auth.secret = Env["ACCESS_SECRET"]?.takeIf { it.isNotBlank() }
     LocalFilesDiscovery.enabled = Env["LOCAL_FILES_DISCOVERY"]?.trim()?.lowercase() in TRUTHY
+    val maxRequestSizeMb = envLong("MAX_REQUEST_SIZE_MB", 64, 1)
+    val limits = limitsFromEnv()
+    val supervisor = Supervisor(limits)
+    Dispatcher.supervisor = supervisor
+    Dispatcher.maxBatchSize = envInt("MAX_BATCH_SIZE", 100, 1)
 
     val app = Javalin.create { config ->
         config.showJavalinBanner = false
-        config.http.maxRequestSize = 64L * 1024 * 1024 // 64 MiB inline bodies
+        // One size limit for both transports: plain bodies (JSON) and multipart uploads.
+        config.http.maxRequestSize = maxRequestSizeMb * 1024 * 1024
+        config.jetty.multipartConfig.maxTotalRequestSize(maxRequestSizeMb, SizeUnit.MB)
+        config.jetty.multipartConfig.maxFileSize(maxRequestSizeMb, SizeUnit.MB)
         config.http.customCompression(CompressionStrategy(null, Gzip()).apply {
             defaultMinSizeForCompression = 512 * 1024
         })
@@ -61,13 +134,18 @@ fun main(args: Array<String>) {
     val mcp = McpBridge(MODULES, SERVER_NAME, SERVER_VERSION)
 
     app.get("/") { ctx -> ctx.html(HtmlDocs.index(MODULES, SERVER_VERSION)) }
-    app.get("/health") { ctx -> ctx.contentType("application/json").result(Json.writeString(healthPayload())) }
+    app.get("/health") { ctx ->
+        val payload = healthPayload(supervisor)
+        // 503 lets a container healthcheck / watchdog restart a server that has stuck calls.
+        ctx.status(if (payload["status"] == "ok") 200 else 503)
+            .contentType("application/json").result(Json.writeString(payload))
+    }
 
-    app.post("/mcp") { ctx -> handleMcp(mcp, ctx) }
+    app.post("/mcp") { ctx -> handleMcp(mcp, ctx, limits) }
     app.get("/mcp") { ctx -> ctx.status(405) } // no server-initiated SSE stream; request/response only
 
     for (module in MODULES) {
-        app.post(module.route) { ctx -> handleRpc(module, ctx) }
+        app.post(module.route) { ctx -> handleRpc(module, ctx, limits) }
         app.get("${module.route}/openrpc.json") { ctx ->
             ctx.contentType("application/json").result(Json.writeString(OpenRpc.document(module, SERVER_VERSION, module.route)))
         }
@@ -80,11 +158,17 @@ fun main(args: Array<String>) {
     println("Docs:  http://$host:$port/")
     println(if (Auth.isConfigured()) "Access secret: ENABLED (send 'X-Access-Secret' header)" else "Access secret: disabled (open access)")
     println(if (LocalFilesDiscovery.isEnabled()) "Local files discovery: ENABLED (clients may reference local paths)" else "Local files discovery: disabled (payload-only mode)")
+    println(
+        "Limits: TTL ${limits.defaultTtl.toMillis()} ms (max ${limits.maxTtl.toMillis()} ms), " +
+            "${limits.maxConcurrentPerRoute} concurrent calls per route, " +
+            (if (limits.maxConcurrentPerClient > 0) "${limits.maxConcurrentPerClient} per client" else "no per-client quota") +
+            ", request size $maxRequestSizeMb MiB"
+    )
     MODULES.forEach { println("  POST ${it.route}   (docs: ${it.route}/docs)") }
     println("  POST /mcp             (MCP Streamable HTTP: all tools)")
 }
 
-private fun handleMcp(mcp: McpBridge, ctx: Context) {
+private fun handleMcp(mcp: McpBridge, ctx: Context, limits: Limits) {
     if (!Auth.authorized(ctx)) {
         ctx.status(403).contentType("application/json")
             .result(Json.writeString(mapOf("error" to "Forbidden: missing or invalid access secret")))
@@ -101,7 +185,7 @@ private fun handleMcp(mcp: McpBridge, ctx: Context) {
         ))
         return
     }
-    val result = mcp.handle(body)
+    val result = mcp.handle(body, callContext(ctx, limits))
     if (result == null) {
         ctx.status(202) // notification: accepted, no response body
     } else {
@@ -109,7 +193,7 @@ private fun handleMcp(mcp: McpBridge, ctx: Context) {
     }
 }
 
-private fun handleRpc(module: ToolModule, ctx: Context) {
+private fun handleRpc(module: ToolModule, ctx: Context, limits: Limits) {
     if (!Auth.authorized(ctx)) {
         ctx.status(403).contentType("application/json")
             .result(Json.writeString(mapOf("error" to "Forbidden: missing or invalid access secret")))
@@ -144,7 +228,7 @@ private fun handleRpc(module: ToolModule, ctx: Context) {
         return writeError(ctx, RpcErrorCodes.PARSE_ERROR, "Invalid JSON: ${e.message}")
     }
 
-    val result = Dispatcher.handle(module, body, parts)
+    val result = Dispatcher.handle(module, body, parts, callContext(ctx, limits))
     if (result == null) {
         ctx.status(204)
     } else {
