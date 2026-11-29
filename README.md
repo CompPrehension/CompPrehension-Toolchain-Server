@@ -18,9 +18,9 @@ class loading, not the actual work.
 
 This server starts the JVM **once**, loads all three toolchains as ordinary Maven dependencies, and
 calls their library APIs **directly, in-process**. Requests arrive over HTTP and return immediately —
-no per-request process spawn. It can be run locally or on a remote host. Concurrency and request
-lifetime are currently weak spots — read [Known limitations](#known-limitations) before relying on it
-as a shared service.
+no per-request process spawn. It can be run locally or on a remote host. Every tool call runs with a time limit and bounded
+concurrency (see [Execution limits](#execution-limits)); read [Known limitations](#known-limitations)
+for what an in-process server still cannot do.
 
 Wherever a CLI printed human-readable text, the server returns **structured JSON** instead. The
 `its_Reasoner` JSON (JSONL) event model is reused as-is.
@@ -36,42 +36,63 @@ Wherever a CLI printed human-readable text, the server returns **structured JSON
 - **Auto-generated docs:** an [OpenRPC](https://open-rpc.org) document (the JSON-RPC equivalent of
   OpenAPI/Swagger) is generated per route from the same method registry the server dispatches against,
   so the docs can never drift from the implementation. A self-contained HTML docs page is served too.
-- **Concurrency:** every request runs synchronously on the Jetty thread that received it. Toolchain
-  operations that touch process-global mutable state (the XML writer's CDATA flag; meaning_tree's
-  node/token id counters) are guarded by per-tool locks — see the limitations below for what that
-  costs.
+- **Concurrency:** every tool call (JSON-RPC and MCP alike) runs on a dedicated worker pool, with a
+  per-call TTL and per-route (optionally per-client) concurrency limits — see
+  [Execution limits](#execution-limits). meaning_tree calls run in parallel: each call numbers its
+  nodes and tokens from counters private to its worker thread, so ids stay deterministic. The XML
+  writer's global CDATA flag in its_DomainModel is still guarded by a short (interruptible) lock.
+
+## Execution limits
+
+Every tool call goes through one supervisor, for JSON-RPC and MCP alike:
+
+- **TTL.** A call that does not finish within its time limit is answered with `-32003` (timeout), and
+  its worker thread is interrupted. The client never waits longer than the TTL. A client may ask for a
+  *shorter or longer* limit with an `X-Request-Timeout: <ms>` header; it is capped by
+  `REQUEST_TTL_MAX_MS`.
+- **Concurrency.** At most `MAX_CONCURRENT_PER_ROUTE` calls run at once per route. A call that cannot get
+  a slot within `QUEUE_WAIT_MS` is answered with `-32004` (busy) instead of queueing forever.
+- **Per-client quota (off by default).** With `MAX_CONCURRENT_PER_CLIENT > 0`, each client gets at most
+  that many concurrent calls. The client is identified by the `X-Client-Id` header, or by its IP when
+  the header is absent. Several agents on one machine (or every client behind a reverse proxy) share
+  one IP, so with the quota on they should each send their own `X-Client-Id`. The header is
+  self-declared: it gives fairness between cooperating clients, not security.
+- **Size limits.** Plain and multipart request bodies are capped at `MAX_REQUEST_SIZE_MB`; a JSON-RPC
+  batch at `MAX_BATCH_SIZE` requests.
+
+**What a timeout actually stops.** The JVM cannot kill a thread, so stopping depends on the toolchain:
+
+- **its_Reasoner** (`reason`, `expression-query`) checks interruption and really stops.
+- **meaning_tree and its_DomainModel** do not check interruption. A timed-out call keeps running on
+  its worker until it returns on its own — a *zombie*. It keeps its slot (so limits reflect the CPU
+  that is really busy, and zombies cannot pile up beyond the slot count) and its temporary files
+  (deleted when it really finishes). These operations are roughly linear in their input, so a call
+  that never returns indicates a toolchain bug, not normal load.
+
+`GET /health` reports the counters under `execution` (`inFlight`, `zombies`, `timedOut`, `rejected` per
+route) and answers **HTTP 503 with `"status":"degraded"`** while any zombie exists, so a container
+healthcheck or watchdog can restart the server. Recommended production flags:
+
+```bash
+java -Xmx2g -XX:+ExitOnOutOfMemoryError -jar target/compph-toolchain-server-<version>.jar
+```
+
+`-XX:+ExitOnOutOfMemoryError` makes the process exit (and the supervisor restart it) instead of
+lingering half-alive after an `OutOfMemoryError`.
 
 ## Known limitations
 
-The server is a development convenience, not yet a robust multi-user service. Known gaps:
-
-- **meaning_tree is effectively single-threaded.** `translate` and `generate` hold one global lock
-  for the whole call, because meaning_tree keeps its node/token id counters in static fields
-  (`Node.setupId` / `Token.setupId`). Concurrent meaning-tree requests queue up behind each other,
-  regardless of who sent them. (`list-langs` and `node-hierarchy` are not locked.)
-- **Concurrency of the other toolchains is unverified.** `/rpc/domain` and `/rpc/reasoner` calls do
-  run in parallel on Jetty threads, but nobody has audited its_DomainModel / its_Reasoner for
-  thread safety beyond the one CDATA flag we know about. Treat parallel results as "probably fine",
-  not guaranteed.
-- **No request lifetime / timeout.** A tool call runs until it returns. If it loops forever (a
-  pathological input, a reasoner that never terminates), the client waits forever, the Jetty thread
-  is lost and CPU keeps burning. If that happens inside `translate`/`generate`, the meaning-tree lock
-  is never released and the whole `/rpc/meaning-tree` route (and the matching MCP tools) hangs until
-  the server is restarted.
-- **No cancellation.** A client disconnecting, or an MCP `notifications/cancelled`, does not stop
-  the computation — it is silently accepted and the work continues.
-- **No limits, quotas or fairness.** There is no cap on concurrent requests per route or per client,
-  and no notion of a client at all beyond the single shared `ACCESS_SECRET`. One heavy client can
-  occupy every thread (or the meaning-tree lock) and starve everyone else.
-- **Batches run sequentially.** A JSON-RPC batch array is executed item by item on one thread; it is
-  not parallelized and its total time is the sum of its items.
-- **No in-process kill switch.** The JVM cannot forcibly stop a running thread (`Thread.stop` is gone
-  since JDK 20), and the toolchains do not check for interruption. So even once timeouts are added,
-  an in-process timeout can only stop *waiting* — reclaiming the CPU from a runaway call needs
-  process isolation or a restart.
-
-If you need reliable service today: run one server per user/consumer, keep inputs small, and put
-an external timeout (reverse proxy / client-side) plus a watchdog restart in front of it.
+- **Zombies need a restart.** See [Execution limits](#execution-limits): a timed-out meaning_tree or
+  its_DomainModel call cannot be stopped in-process. Only a restart (or, in the future, worker
+  processes) reclaims its CPU.
+- **Thread safety of its_DomainModel / its_Reasoner is not formally audited.** Their calls run in
+  parallel; the only known process-global mutable state (the XML writer's CDATA flag) is guarded.
+  No other shared mutable state was found, but no exhaustive review was done either.
+- **No cancellation by the client.** A client disconnecting, or an MCP `notifications/cancelled`, does
+  not stop the computation; the TTL is what bounds it. (Jetty only notices a closed socket when it
+  writes the response.)
+- **Batches run sequentially.** A JSON-RPC batch array is executed item by item; each item gets its own
+  TTL, so the batch can take up to `MAX_BATCH_SIZE × TTL`.
 
 ## Prerequisites
 
@@ -92,6 +113,10 @@ enum serialization/subtraction fixes in the server's bundled dependency.
 mvn -DskipTests package
 ```
 
+The server needs a meaning_tree build with per-thread id scopes (`Node.enterThreadIdScope` /
+`Token.enterThreadIdScope`); if compilation fails on them, run `mvn install` in the `meaning_tree`
+checkout first.
+
 This produces the runnable fat JAR `target/compph-toolchain-server-<version>.jar`.
 
 ## Run
@@ -109,6 +134,16 @@ Configuration comes from process environment variables and/or a `.env` file in t
 | Port | first CLI arg, or `PORT` | `8080` |
 | Host/bind address | `HOST` | `0.0.0.0` |
 | Access secret | `ACCESS_SECRET` | _(disabled)_ |
+| Local path payloads | `LOCAL_FILES_DISCOVERY` | `false` |
+| Max request body (JSON and multipart), MiB | `MAX_REQUEST_SIZE_MB` | `64` |
+| Default tool-call TTL, ms | `REQUEST_TTL_MS` | `60000` |
+| Upper bound for a client-requested TTL, ms | `REQUEST_TTL_MAX_MS` | `300000` |
+| Concurrent calls per route | `MAX_CONCURRENT_PER_ROUTE` | number of CPU cores |
+| Concurrent calls per client (`0` = no quota) | `MAX_CONCURRENT_PER_CLIENT` | `0` |
+| Wait for a free slot before `-32004`, ms | `QUEUE_WAIT_MS` | `10000` |
+| Max requests in a JSON-RPC batch | `MAX_BATCH_SIZE` | `100` |
+
+Invalid numeric values stop the server at start-up with an error naming the setting.
 
 On start-up the server prints its address and the available routes. Open `http://<host>:<port>/` for
 the documentation index.
@@ -142,7 +177,7 @@ curl -s http://localhost:8080/rpc/meaning-tree \
 | Endpoint | Description |
 |----------|-------------|
 | `GET /` | HTML index listing all routes and the payload conventions |
-| `GET /health` | Liveness probe + self-description: server name, version, and the registry of available tools with their routes (`{"status":"ok","server":"compph-toolchain-server","version":"…","tools":[{"name":"its_DomainModel","route":"/rpc/domain","docs":"…","openrpc":"…"},…]}`) |
+| `GET /health` | Liveness probe + self-description: server name, version, execution limits and counters, and the registry of available tools with their routes (`{"status":"ok","server":"compph-toolchain-server","version":"…","execution":{"limits":{…},"zombies":0,"activeClients":0,"routes":{"/rpc/domain":{"inFlight":0,"zombies":0,"timedOut":0,"rejected":0,"limit":8}}},"tools":[{"name":"its_DomainModel","route":"/rpc/domain","docs":"…","openrpc":"…"},…]}`). Answers HTTP 503 with `"status":"degraded"` while a timed-out call is still running. |
 | `GET {route}/docs` | Self-contained HTML docs for one toolchain |
 | `GET {route}/openrpc.json` | Machine-readable OpenRPC document for one toolchain |
 | `POST /mcp` | MCP (Model Context Protocol) endpoint exposing every method as an MCP tool — see below. Behind `ACCESS_SECRET` like the RPC routes. |
@@ -343,6 +378,11 @@ Errors follow JSON-RPC 2.0. In addition to the standard codes
 - `-32000` — a toolchain raised an exception while processing valid params. The `error.data` carries
   `exceptionName`, `rootCause`, `rootCauseMessage` and a trimmed `stackTrace`.
 - `-32001` — a file/directory payload could not be resolved or materialized.
+- `-32002` — a `{"path": …}` payload was sent but `LOCAL_FILES_DISCOVERY` is disabled.
+- `-32003` — the tool call exceeded its TTL. `error.data` carries `ttlMs`, `route` and `method`.
+- `-32004` — no free execution slot (route or client limit) within `QUEUE_WAIT_MS`; retry later.
+
+Over MCP, these errors are reported in-band as a tool result with `isError: true`.
 
 ## License
 
