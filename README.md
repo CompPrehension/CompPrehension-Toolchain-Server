@@ -98,6 +98,7 @@ lingering half-alive after an `OutOfMemoryError`.
 
 - **JDK 25+** (required by TPG).
 - **Maven 3.9+**.
+- **Git**, to bundle the agent skills during the build (unless `-Dskills.skip=true` is set).
 - The three toolchain artifacts must be resolvable — either already installed in your local
   `~/.m2/repository` (run `mvn install` in each project), or available via the configured
   [jitpack.io](https://jitpack.io) repository. The expected versions are pinned in
@@ -118,6 +119,24 @@ checkout first.
 
 This produces the runnable fat JAR `target/compph-toolchain-server-<version>.jar`.
 
+### Bundled agent skills
+
+At `generate-resources`, Maven clones the two skill repositories into `target/skill-repositories/`
+and checks out the pinned commits. Subsequent builds reuse matching checkouts; changing a revision
+fetches and checks out that commit. The committed files are exported into
+`target/generated-resources/skills/` and included in the fat JAR. Git and the skill repositories are
+only needed at build time.
+
+| Skill | Repository / revision properties in `pom.xml` |
+|-------|-----------------------------------------------|
+| `thought-process-graph` | `skills.tpg.repository`, `skills.tpg.revision` |
+| `visualize-thought-process-graph` | `skills.visualize.repository`, `skills.visualize.revision` |
+
+Update the revision to a full commit SHA when releasing a new version of either skill. For a build
+using local Git repositories, override the repository URLs with `-Dskills.tpg.repository=...` and
+`-Dskills.visualize.repository=...`. Build without skills via `mvn -Dskills.skip=true package`;
+its MCP skill and resource lists will be empty.
+
 ## Run
 
 ```bash
@@ -133,6 +152,7 @@ Configuration comes from process environment variables and/or a `.env` file in t
 | Port | first CLI arg, or `PORT` | `8080` |
 | Host/bind address | `HOST` | `0.0.0.0` |
 | Access secret | `ACCESS_SECRET` | _(disabled)_ |
+| Allowed MCP browser origins (comma-separated) | `MCP_ALLOWED_ORIGINS` | _(empty)_ |
 | Local path payloads | `LOCAL_FILES_DISCOVERY` | `false` |
 | Max request body (JSON and multipart), MiB | `MAX_REQUEST_SIZE_MB` | `64` |
 | Default tool-call TTL, ms | `REQUEST_TTL_MS` | `60000` |
@@ -192,13 +212,21 @@ method becomes an MCP tool named `<module>__<method>` (e.g. `meaning-tree__list-
 `domain__validate-dsm`); the tool list, input schemas, and output schemas are generated from the same
 registry that drives the HTTP RPC routes, so **any method or module you add shows up automatically**.
 
-Supported MCP methods: `initialize`, `tools/list`, `tools/call`, `ping`. The endpoint is stateless
+The endpoint is stateless
 (no session id, no server-initiated SSE) and is guarded by `ACCESS_SECRET` when set — send it via
 `Authorization: Bearer <secret>` (or the other accepted forms). File arguments use the same
 FileSource/DirSource convention, minus the multipart `ref` variant (use `text`/`base64`/`path`).
-The server negotiates MCP revisions `2025-06-18` and `2025-03-26`. After initialization, send the
-negotiated revision in the `MCP-Protocol-Version` header; when omitted, `2025-03-26` is assumed for
-backwards compatibility. Unsupported header values receive HTTP 400.
+Requests with an `Origin` header must match one of the values in `MCP_ALLOWED_ORIGINS`.
+
+| MCP revision | Discovery | Requests |
+|--------------|-----------|----------|
+| `2026-07-28` | `server/discover` | `tools/list`, `tools/call`, `resources/list`, `resources/read`, `resources/templates/list`, `skills/list`, `skills/get`, `resources/directory/read` |
+| `2025-06-18`, `2025-03-26` | `initialize` | `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `resources/templates/list` |
+
+Modern requests carry `MCP-Protocol-Version`, `Mcp-Method`, and (for `tools/call` and
+`resources/read`) `Mcp-Name` headers, plus protocol and client-capability metadata in `params._meta`.
+For legacy clients, send the negotiated revision after initialization; if its header is omitted,
+`2025-03-26` is assumed. The server implements the request/response transport for both formats.
 
 ```bash
 # List the available tools
@@ -212,6 +240,24 @@ curl -s http://localhost:8080/mcp -H 'Content-Type: application/json' \
 
 Point any MCP client (e.g. the [MCP Inspector](https://github.com/modelcontextprotocol/inspector))
 at `http://localhost:8080/mcp` using the **Streamable HTTP** transport.
+
+The modern revision also advertises the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills).
+List the bundled skills (with frontmatter, file URIs, SHA-256 digests and sizes):
+
+```bash
+curl -s http://localhost:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: skills/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"skills/list","params":{"_meta":{
+    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+Use `skills/get` with a skill's `SKILL.md` URI to retrieve its manifest; `resources/read` retrieves
+any file by URI as UTF-8 text or Base64 bytes. Clients on legacy revisions can use the regular
+resource methods to access those files, for example `skill://thought-process-graph/SKILL.md`.
 
 ## Request format
 

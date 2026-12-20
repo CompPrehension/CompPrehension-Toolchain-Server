@@ -19,7 +19,7 @@ import org.vstu.compprehension.toolchain.rpc.ToolModule
  * JSON-RPC tool registry. MCP is itself JSON-RPC 2.0, so this bridge only has to:
  *
  *  - flatten every module's methods into one MCP tool namespace (`<moduleId>__<method>`),
- *  - answer the handful of MCP protocol methods (`initialize`, `tools/list`, `tools/call`, `ping`),
+ *  - answer discovery/initialization and tool requests for both protocol eras,
  *  - reuse [Dispatcher.invoke] to actually execute a tool.
  *
  * The tool list is derived from [modules] once at construction, so any method added to a service —
@@ -33,6 +33,7 @@ class McpBridge(
     modules: List<ToolModule>,
     private val serverName: String,
     private val version: String,
+    private val skills: SkillCatalog = SkillCatalog.load(),
 ) {
     /** Insertion-ordered map of MCP tool name -> (module, backing method). Order drives `tools/list`. */
     private val tools: Map<String, Pair<ToolModule, RpcMethod>> = buildMap {
@@ -52,7 +53,7 @@ class McpBridge(
      * Handles one MCP JSON-RPC message. Returns the object to serialize back, or `null` when the
      * message was a notification (no response body warranted).
      */
-    fun handle(body: JsonNode, call: CallContext): Any? {
+    fun handle(body: JsonNode, call: CallContext): RpcResponse? {
         if (!body.isObject) {
             return RpcResponse.failure(
                 NullNode.instance,
@@ -65,44 +66,81 @@ class McpBridge(
             ?: return if (isNotification) null
             else RpcResponse.failure(id, RpcError(RpcErrorCodes.INVALID_REQUEST, "Missing or non-string 'method'"))
         val params = body.get("params")
+        val modern = McpProtocol.isModern(body)
 
         return try {
-            when (method) {
-                "initialize" -> reply(id, isNotification, initialize(params))
-                "ping" -> reply(id, isNotification, emptyMap<String, Any?>())
-                "tools/list" -> reply(id, isNotification, toolsList())
-                "tools/call" -> reply(id, isNotification, toolsCall(params, call))
-                else ->
-                    // Unknown notifications (e.g. notifications/initialized, notifications/cancelled)
-                    // are silently accepted; unknown requests get a proper method-not-found error.
-                    if (isNotification) null
-                    else RpcResponse.failure(id, RpcError(RpcErrorCodes.METHOD_NOT_FOUND, "Unknown MCP method '$method'"))
+            if (modern && (body.path("jsonrpc").asText() != "2.0" || (!id.isTextual && !id.isNumber))) {
+                return RpcResponse.failure(NullNode.instance, RpcError(RpcErrorCodes.INVALID_REQUEST, "Expected a JSON-RPC 2.0 request with an id"))
             }
+            if (modern) McpProtocol.validateModernMetadata(body)?.let { throw RpcException(it) }
+            val result = when {
+                method == "initialize" && !modern -> initialize(params)
+                method == "server/discover" && modern -> discover()
+                method == "ping" && !modern -> emptyMap<String, Any?>()
+                method == "tools/list" -> unpaged(params) { toolsList() }
+                method == "tools/call" -> toolsCall(params, call, modern)
+                method == "resources/list" -> unpaged(params) { skills.listResources() }
+                method == "resources/templates/list" -> unpaged(params) { mapOf("resourceTemplates" to emptyList<Any>()) }
+                method == "resources/read" -> skills.readResource(resourceUri(params))
+                method == "skills/list" && modern -> unpaged(params) { skills.listSkills() }
+                method == "skills/get" && modern -> skills.getSkill(resourceUri(params))
+                method == "resources/directory/read" && modern -> unpaged(params) { skills.readDirectory(resourceUri(params)) }
+                else -> throw RpcException(RpcErrorCodes.METHOD_NOT_FOUND, "Unknown MCP method '$method'")
+            }
+            if (isNotification) null else RpcResponse.success(
+                id,
+                if (modern) modernResult(result, cacheable = method != "tools/call") else result,
+            )
         } catch (e: RpcException) {
             if (isNotification) null else RpcResponse.failure(id, e.error)
         }
     }
-
-    private fun reply(id: JsonNode, isNotification: Boolean, result: Any?): Any? =
-        if (isNotification) null else RpcResponse.success(id, result)
 
     // ---- MCP methods -----------------------------------------------------------------------------
 
     private fun initialize(params: JsonNode?): Map<String, Any?> {
         val requestedVersion = params.textOrNull("protocolVersion")
             ?: throw RpcException(RpcErrorCodes.INVALID_PARAMS, "initialize requires a 'protocolVersion'")
-        val negotiatedVersion = requestedVersion.takeIf { it in SUPPORTED_PROTOCOL_VERSIONS }
-            ?: DEFAULT_PROTOCOL_VERSION
+        val negotiatedVersion = requestedVersion.takeIf { it in McpProtocol.legacyVersions }
+            ?: McpProtocol.DEFAULT_LEGACY_VERSION
         return mapOf(
             "protocolVersion" to negotiatedVersion,
-            "capabilities" to mapOf("tools" to mapOf("listChanged" to false)),
+            "capabilities" to mapOf("tools" to mapOf("listChanged" to false), "resources" to emptyMap<String, Any?>()),
             "serverInfo" to mapOf("name" to serverName, "version" to version),
             "instructions" to INSTRUCTIONS,
         )
     }
 
+    private fun discover(): Map<String, Any?> = mapOf(
+        "supportedVersions" to McpProtocol.supportedVersions,
+        "capabilities" to mapOf(
+            "tools" to emptyMap<String, Any?>(),
+            "resources" to emptyMap<String, Any?>(),
+            "extensions" to mapOf("io.modelcontextprotocol/skills" to mapOf("directoryRead" to true)),
+        ),
+        "instructions" to INSTRUCTIONS,
+    )
+
+    private fun modernResult(result: Map<String, Any?>, cacheable: Boolean): Map<String, Any?> = buildMap {
+        put("resultType", "complete")
+        putAll(result)
+        put("_meta", mapOf("io.modelcontextprotocol/serverInfo" to mapOf("name" to serverName, "version" to version)))
+        if (cacheable) {
+            put("ttlMs", 300_000)
+            put("cacheScope", "private")
+        }
+    }
+
     private fun toolsList(): Map<String, Any?> =
         mapOf("tools" to tools.map { (name, entry) -> toolDescriptor(name, entry.second) })
+
+    private fun resourceUri(params: JsonNode?): String = params.textOrNull("uri")
+        ?: throw RpcException(RpcErrorCodes.INVALID_PARAMS, "A resource 'uri' is required")
+
+    private inline fun unpaged(params: JsonNode?, result: () -> Map<String, Any?>): Map<String, Any?> {
+        if (params?.has("cursor") == true) throw RpcException(RpcErrorCodes.INVALID_PARAMS, "Unknown cursor")
+        return result()
+    }
 
     private fun toolDescriptor(name: String, method: RpcMethod): Map<String, Any?> = buildMap {
         put("name", name)
@@ -112,11 +150,11 @@ class McpBridge(
         if (method.result.schema["type"] == "object") put("outputSchema", method.result.schema)
     }
 
-    private fun toolsCall(params: JsonNode?, call: CallContext): Map<String, Any?> {
+    private fun toolsCall(params: JsonNode?, call: CallContext, modern: Boolean): Map<String, Any?> {
         val name = params.textOrNull("name")
             ?: throw RpcException(RpcErrorCodes.INVALID_PARAMS, "tools/call requires a 'name'")
         val (module, method) = tools[name]
-            ?: throw RpcException(RpcErrorCodes.METHOD_NOT_FOUND, "Unknown tool '$name'. Known: ${tools.keys.sorted()}")
+            ?: throw RpcException(if (modern) RpcErrorCodes.INVALID_PARAMS else RpcErrorCodes.METHOD_NOT_FOUND, "Unknown tool '$name'. Known: ${tools.keys.sorted()}")
         val arguments = params?.get("arguments")
         return try {
             successResult(Dispatcher.invoke(module, method, arguments, emptyMap(), call))
@@ -133,7 +171,7 @@ class McpBridge(
         put("content", listOf(mapOf("type" to "text", "text" to prettyWriter.writeValueAsString(result))))
         // structuredContent must be an object; only attach it when the result actually is one.
         val tree = Json.mapper.valueToTree<JsonNode>(result)
-        if (tree != null && tree.isObject) put("structuredContent", result)
+        if (tree.isObject) put("structuredContent", result)
     }
 
     private fun errorResult(error: RpcError): Map<String, Any?> {
@@ -170,20 +208,10 @@ class McpBridge(
 
     companion object {
         /** Latest MCP protocol revision we implement; used when the client doesn't request one. */
-        const val DEFAULT_PROTOCOL_VERSION = "2025-06-18"
+        const val DEFAULT_PROTOCOL_VERSION = McpProtocol.DEFAULT_LEGACY_VERSION
 
         /** Version assumed by the Streamable HTTP specification when the request header is absent. */
-        const val LEGACY_PROTOCOL_VERSION = "2025-03-26"
-
-        val SUPPORTED_PROTOCOL_VERSIONS: Set<String> =
-            setOf(DEFAULT_PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION)
-
-        fun protocolVersionError(method: String?, headerValue: String?): String? {
-            if (method == "initialize") return null
-            val version = headerValue ?: LEGACY_PROTOCOL_VERSION
-            return if (version in SUPPORTED_PROTOCOL_VERSIONS) null
-            else "Unsupported MCP-Protocol-Version '$version'. Supported: ${SUPPORTED_PROTOCOL_VERSIONS.sorted()}"
-        }
+        const val LEGACY_PROTOCOL_VERSION = McpProtocol.EARLIEST_VERSION
 
         /** MCP clients commonly restrict tool names to this character set. */
         private val TOOL_NAME_PATTERN = Regex("^[A-Za-z0-9_-]+\$")
@@ -198,6 +226,9 @@ class McpBridge(
             DirSource is {"files":{"relative/path":FileSource,...}} or {"path":...}. The {"ref":...}
             (multipart upload) variant is NOT available over MCP. The {"path":...} variant references a
             local filesystem path and requires the server to run with LOCAL_FILES_DISCOVERY=true.
+
+            Bundled agent skills are discoverable through resources/list and, on MCP 2026-07-28,
+            skills/list. Read their files using resources/read.
         """.trimIndent()
     }
 }

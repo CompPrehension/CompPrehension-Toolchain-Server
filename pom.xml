@@ -26,6 +26,13 @@
         <tpg.version>4.0.0</tpg.version>
         <meaningtree.version>1.0-SNAPSHOT</meaningtree.version>
 
+        <!-- Immutable Git revisions of the skills distributed with the server. -->
+        <skills.skip>false</skills.skip>
+        <skills.tpg.repository>https://github.com/CompPrehension/thought-process-graph-skill.git</skills.tpg.repository>
+        <skills.tpg.revision>e6724c93423bdbb056ff789911e9685d47ec9f24</skills.tpg.revision>
+        <skills.visualize.repository>https://github.com/CompPrehension/visualize-thought-process-graph.git</skills.visualize.repository>
+        <skills.visualize.revision>0dc7a459ca8a895057bdf30f7ddbbc764c6fbb99</skills.visualize.revision>
+
         <javalin.version>6.7.0</javalin.version>
         <jackson.version>2.18.2</jackson.version>
         <slf4j.version>2.0.16</slf4j.version>
@@ -136,6 +143,11 @@
             <artifactId>jackson-module-kotlin</artifactId>
             <version>${jackson.version}</version>
         </dependency>
+        <dependency>
+            <groupId>org.yaml</groupId>
+            <artifactId>snakeyaml</artifactId>
+            <version>2.6</version>
+        </dependency>
 
         <!-- Logging backend -->
         <dependency>
@@ -162,7 +174,38 @@
     <build>
         <sourceDirectory>src/main/kotlin</sourceDirectory>
         <testSourceDirectory>src/test/kotlin</testSourceDirectory>
+        <resources>
+            <resource><directory>src/main/resources</directory></resource>
+            <resource><directory>${project.build.directory}/generated-resources</directory></resource>
+        </resources>
         <plugins>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.5.0</version>
+                <executions>
+                    <execution>
+                        <id>bundle-skills</id>
+                        <phase>generate-resources</phase>
+                        <goals><goal>exec</goal></goals>
+                        <configuration>
+                            <executable>${java.home}/bin/java</executable>
+                            <arguments>
+                                <argument>${project.basedir}/build/BundleSkills.java</argument>
+                                <argument>${project.build.directory}</argument>
+                                <argument>${project.build.outputDirectory}</argument>
+                                <argument>${skills.skip}</argument>
+                                <argument>thought-process-graph</argument>
+                                <argument>${skills.tpg.repository}</argument>
+                                <argument>${skills.tpg.revision}</argument>
+                                <argument>visualize-thought-process-graph</argument>
+                                <argument>${skills.visualize.repository}</argument>
+                                <argument>${skills.visualize.revision}</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.jetbrains.kotlin</groupId>
                 <artifactId>kotlin-maven-plugin</artifactId>

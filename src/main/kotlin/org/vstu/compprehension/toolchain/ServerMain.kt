@@ -9,6 +9,7 @@ import io.javalin.http.Context
 import org.vstu.compprehension.toolchain.docs.HtmlDocs
 import org.vstu.compprehension.toolchain.docs.OpenRpc
 import org.vstu.compprehension.toolchain.mcp.McpBridge
+import org.vstu.compprehension.toolchain.mcp.McpProtocol
 import org.vstu.compprehension.toolchain.rpc.CallContext
 import org.vstu.compprehension.toolchain.rpc.Dispatcher
 import org.vstu.compprehension.toolchain.rpc.Limits
@@ -132,6 +133,7 @@ fun main(args: Array<String>) {
     }
 
     val mcp = McpBridge(MODULES, SERVER_NAME, SERVER_VERSION)
+    val mcpAllowedOrigins = Env["MCP_ALLOWED_ORIGINS"].orEmpty().split(',').map(String::trim).filter(String::isNotEmpty).toSet()
 
     app.get("/") { ctx -> ctx.html(HtmlDocs.index(MODULES, SERVER_VERSION)) }
     app.get("/health") { ctx ->
@@ -141,8 +143,9 @@ fun main(args: Array<String>) {
             .contentType("application/json").result(Json.writeString(payload))
     }
 
-    app.post("/mcp") { ctx -> handleMcp(mcp, ctx, limits) }
+    app.post("/mcp") { ctx -> handleMcp(mcp, ctx, limits, mcpAllowedOrigins) }
     app.get("/mcp") { ctx -> ctx.status(405) } // no server-initiated SSE stream; request/response only
+    app.delete("/mcp") { ctx -> ctx.status(405) } // no MCP sessions
 
     for (module in MODULES) {
         app.post(module.route) { ctx -> handleRpc(module, ctx, limits) }
@@ -168,7 +171,13 @@ fun main(args: Array<String>) {
     println("  POST /mcp             (MCP Streamable HTTP: all tools)")
 }
 
-private fun handleMcp(mcp: McpBridge, ctx: Context, limits: Limits) {
+private fun handleMcp(mcp: McpBridge, ctx: Context, limits: Limits, allowedOrigins: Set<String>) {
+    val origin = ctx.header("Origin")
+    if (origin != null && origin !in allowedOrigins) {
+        ctx.status(403).contentType("application/json")
+            .result(Json.writeString(mapOf("error" to "Forbidden: MCP Origin is not allowed")))
+        return
+    }
     if (!Auth.authorized(ctx)) {
         ctx.status(403).contentType("application/json")
             .result(Json.writeString(mapOf("error" to "Forbidden: missing or invalid access secret")))
@@ -179,9 +188,9 @@ private fun handleMcp(mcp: McpBridge, ctx: Context, limits: Limits) {
     } catch (e: Exception) {
         return writeError(ctx, RpcErrorCodes.PARSE_ERROR, "Invalid JSON: ${e.message}")
     }
-    McpBridge.protocolVersionError(body.get("method")?.asText(), ctx.header("MCP-Protocol-Version"))?.let { message ->
+    McpProtocol.validateHttp(body, ctx::header)?.let { error ->
         ctx.status(400).contentType("application/json").result(Json.writeString(
-            RpcResponse.failure(body.get("id") ?: NullNode.instance, RpcError(RpcErrorCodes.INVALID_REQUEST, message))
+            RpcResponse.failure(body.get("id") ?: NullNode.instance, error)
         ))
         return
     }
@@ -189,6 +198,12 @@ private fun handleMcp(mcp: McpBridge, ctx: Context, limits: Limits) {
     if (result == null) {
         ctx.status(202) // notification: accepted, no response body
     } else {
+        if (McpProtocol.isModern(body, ctx.header("MCP-Protocol-Version"))) {
+            when (result.error?.code) {
+                RpcErrorCodes.METHOD_NOT_FOUND -> ctx.status(404)
+                RpcErrorCodes.INVALID_PARAMS, RpcErrorCodes.INVALID_REQUEST -> ctx.status(400)
+            }
+        }
         ctx.contentType("application/json").result(Json.writeString(result))
     }
 }
