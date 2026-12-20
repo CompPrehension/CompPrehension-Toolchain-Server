@@ -1,6 +1,6 @@
 package org.vstu.compprehension.toolchain.tools
 
-import its.model.definition.loqi.DomainLoqiBuilder
+import tpg.model.definition.loqi.DomainLoqiBuilder
 import org.vstu.compprehension.toolchain.Json
 import org.vstu.compprehension.toolchain.rpc.CallContext
 import org.vstu.compprehension.toolchain.rpc.Dispatcher

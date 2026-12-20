@@ -1,26 +1,26 @@
 package org.vstu.compprehension.toolchain.tools
 
 import com.fasterxml.jackson.databind.JsonNode
-import its.model.DirectoryScanUtils
-import its.model.DomainSolvingModel
-import its.model.definition.DomainModel
-import its.model.definition.compat.DomainDictionariesRDFBuilder
-import its.model.definition.loqi.DomainLoqiBuilder
-import its.model.definition.loqi.DomainLoqiWriter
-import its.model.definition.loqi.LoqiWriteOptions
-import its.model.definition.loqi.TreeLoqiBuilder
-import its.model.definition.loqi.TreeLoqiWriter
-import its.model.definition.rdf.DomainRDFFiller
-import its.model.definition.rdf.DomainRDFWriter
-import its.model.definition.rdf.RDFUtils
-import its.model.nodes.DecisionTree
-import its.model.nodes.DecisionTreeNode
-import its.model.nodes.allNodes
-import its.model.nodes.childrenSummary
-import its.model.nodes.toJsonMap
-import its.model.nodes.toView
-import its.model.nodes.xml.DecisionTreeXMLBuilder
-import its.model.nodes.xml.DecisionTreeXMLWriter
+import tpg.model.DirectoryScanUtils
+import tpg.model.DomainSolvingModel
+import tpg.model.definition.DomainModel
+import tpg.model.definition.compat.DomainDictionariesRDFBuilder
+import tpg.model.definition.loqi.DomainLoqiBuilder
+import tpg.model.definition.loqi.DomainLoqiWriter
+import tpg.model.definition.loqi.LoqiWriteOptions
+import tpg.model.definition.loqi.TreeLoqiBuilder
+import tpg.model.definition.loqi.TreeLoqiWriter
+import tpg.model.definition.rdf.DomainRDFFiller
+import tpg.model.definition.rdf.DomainRDFWriter
+import tpg.model.definition.rdf.RDFUtils
+import tpg.model.nodes.DecisionTree
+import tpg.model.nodes.DecisionTreeNode
+import tpg.model.nodes.allNodes
+import tpg.model.nodes.childrenSummary
+import tpg.model.nodes.toJsonMap
+import tpg.model.nodes.toView
+import tpg.model.nodes.xml.DecisionTreeXMLBuilder
+import tpg.model.nodes.xml.DecisionTreeXMLWriter
 import org.vstu.compprehension.toolchain.boolOr
 import org.vstu.compprehension.toolchain.child
 import org.vstu.compprehension.toolchain.intOrNull
@@ -38,7 +38,7 @@ import java.nio.file.Path
 import java.util.concurrent.locks.ReentrantLock
 
 /**
- * Wraps the `its_DomainModel` CLI (`domain-cli`) as JSON-RPC methods. Each method mirrors a CLI
+ * Wraps the `tpg.model` CLI (`model-cli`) as JSON-RPC methods. Each method mirrors a CLI
  * subcommand but returns structured JSON instead of printing to stdout.
  */
 object DomainService {
@@ -51,7 +51,7 @@ object DomainService {
 
     fun module(): ToolModule = ToolModule(
         route = "/rpc/domain",
-        title = "its_DomainModel",
+        title = "tpg.model",
         description = "Validation and conversion of domain models and decision trees (LOQI / XML / RDF / CSV dictionaries).",
         methods = listOf(
             validateDsm(),

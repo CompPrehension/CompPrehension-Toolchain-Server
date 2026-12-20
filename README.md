@@ -5,8 +5,8 @@ as in-process services:
 
 | Toolchain | Route | What it does |
 |-----------|-------|--------------|
-| its_DomainModel | `POST /rpc/domain` | Validate/convert domain models & decision trees (LOQI / XML / RDF / CSV dictionaries) |
-| its_Reasoner | `POST /rpc/reasoner` | Run decision-tree reasoning and LOQI expression queries |
+| tpg.model | `POST /rpc/domain` | Validate/convert domain models & decision trees (LOQI / XML / RDF / CSV dictionaries) |
+| tpg.reasoner | `POST /rpc/reasoner` | Run decision-tree reasoning and LOQI expression queries |
 | meaning_tree | `POST /rpc/meaning-tree` | Translate / serialize source code via the universal Meaning Tree |
 
 ## Why this exists
@@ -23,14 +23,14 @@ concurrency (see [Execution limits](#execution-limits)); read [Known limitations
 for what an in-process server still cannot do.
 
 Wherever a CLI printed human-readable text, the server returns **structured JSON** instead. The
-`its_Reasoner` JSON (JSONL) event model is reused as-is.
+`tpg.reasoner` JSON (JSONL) event model is reused as-is.
 
 ## Design at a glance
 
 - **Stack:** Kotlin + [Javalin](https://javalin.io) (embedded Jetty, one pool thread per in-flight
   request) + Jackson. Built to a single runnable fat JAR with the Maven Shade plugin.
 - **In-process reuse:** the toolchains are consumed as dependencies
-  (`com.github.CompPrehension:its_DomainModel`, `com.github.CompPrehension:its_Reasoner`,
+  (`com.github.CompPrehension.tpg:model`, `com.github.CompPrehension.tpg:reasoner`,
   `org.vstu.meaningtree:application`), so their logic runs without subprocesses or stdout capture.
 - **One route per toolchain**, each hosting a set of JSON-RPC methods that mirror the CLI subcommands.
 - **Auto-generated docs:** an [OpenRPC](https://open-rpc.org) document (the JSON-RPC equivalent of
@@ -40,7 +40,7 @@ Wherever a CLI printed human-readable text, the server returns **structured JSON
   per-call TTL and per-route (optionally per-client) concurrency limits — see
   [Execution limits](#execution-limits). meaning_tree calls run in parallel: each call numbers its
   nodes and tokens from counters private to its worker thread, so ids stay deterministic. The XML
-  writer's global CDATA flag in its_DomainModel is still guarded by a short (interruptible) lock.
+  writer's global CDATA flag in tpg.model is still guarded by a short (interruptible) lock.
 
 ## Execution limits
 
@@ -62,8 +62,8 @@ Every tool call goes through one supervisor, for JSON-RPC and MCP alike:
 
 **What a timeout actually stops.** The JVM cannot kill a thread, so stopping depends on the toolchain:
 
-- **its_Reasoner** (`reason`, `expression-query`) checks interruption and really stops.
-- **meaning_tree and its_DomainModel** do not check interruption. A timed-out call keeps running on
+- **tpg.reasoner** (`reason`, `expression-query`) checks interruption and really stops.
+- **meaning_tree and tpg.model** do not check interruption. A timed-out call keeps running on
   its worker until it returns on its own — a *zombie*. It keeps its slot (so limits reflect the CPU
   that is really busy, and zombies cannot pile up beyond the slot count) and its temporary files
   (deleted when it really finishes). These operations are roughly linear in their input, so a call
@@ -83,9 +83,9 @@ lingering half-alive after an `OutOfMemoryError`.
 ## Known limitations
 
 - **Zombies need a restart.** See [Execution limits](#execution-limits): a timed-out meaning_tree or
-  its_DomainModel call cannot be stopped in-process. Only a restart (or, in the future, worker
+  tpg.model call cannot be stopped in-process. Only a restart (or, in the future, worker
   processes) reclaims its CPU.
-- **Thread safety of its_DomainModel / its_Reasoner is not formally audited.** Their calls run in
+- **Thread safety of tpg.model / tpg.reasoner is not formally audited.** Their calls run in
   parallel; the only known process-global mutable state (the XML writer's CDATA flag) is guarded.
   No other shared mutable state was found, but no exhaustive review was done either.
 - **No cancellation by the client.** A client disconnecting, or an MCP `notifications/cancelled`, does
@@ -96,18 +96,17 @@ lingering half-alive after an `OutOfMemoryError`.
 
 ## Prerequisites
 
-- **JDK 21+** (developed/tested on JDK 25).
+- **JDK 25+** (required by TPG).
 - **Maven 3.9+**.
 - The three toolchain artifacts must be resolvable — either already installed in your local
   `~/.m2/repository` (run `mvn install` in each project), or available via the configured
   [jitpack.io](https://jitpack.io) repository. The expected versions are pinned in
-  [`pom.xml`](pom.xml) (`its.domainmodel.version`, `its.reasoner.version`, `meaningtree.version`).
+  [`pom.xml`](pom.xml) (`tpg.version`, `meaningtree.version`).
 
 ## Build
 
-When building these LOQI operations from sibling checkouts, first run `mvn install` in the updated
-`its_DomainModel` checkout, then build this server. This includes the empty-domain parser and
-enum serialization/subtraction fixes in the server's bundled dependency.
+When building TPG from a sibling checkout, first run `mvn -pl tpg.reasoner -am install` in the `tpg`
+checkout, then build this server.
 
 ```bash
 mvn -DskipTests package
@@ -177,7 +176,7 @@ curl -s http://localhost:8080/rpc/meaning-tree \
 | Endpoint | Description |
 |----------|-------------|
 | `GET /` | HTML index listing all routes and the payload conventions |
-| `GET /health` | Liveness probe + self-description: server name, version, execution limits and counters, and the registry of available tools with their routes (`{"status":"ok","server":"compph-toolchain-server","version":"…","execution":{"limits":{…},"zombies":0,"activeClients":0,"routes":{"/rpc/domain":{"inFlight":0,"zombies":0,"timedOut":0,"rejected":0,"limit":8}}},"tools":[{"name":"its_DomainModel","route":"/rpc/domain","docs":"…","openrpc":"…"},…]}`). Answers HTTP 503 with `"status":"degraded"` while a timed-out call is still running. |
+| `GET /health` | Liveness probe + self-description: server name, version, execution limits and counters, and the registry of available tools with their routes (`{"status":"ok","server":"compph-toolchain-server","version":"…","execution":{"limits":{…},"zombies":0,"activeClients":0,"routes":{"/rpc/domain":{"inFlight":0,"zombies":0,"timedOut":0,"rejected":0,"limit":8}}},"tools":[{"name":"tpg.model","route":"/rpc/domain","docs":"…","openrpc":"…"},…]}`). Answers HTTP 503 with `"status":"degraded"` while a timed-out call is still running. |
 | `GET {route}/docs` | Self-contained HTML docs for one toolchain |
 | `GET {route}/openrpc.json` | Machine-readable OpenRPC document for one toolchain |
 | `POST /mcp` | MCP (Model Context Protocol) endpoint exposing every method as an MCP tool — see below. Behind `ACCESS_SECRET` like the RPC routes. |
@@ -265,7 +264,7 @@ You may include other relative paths too; only the names the toolchains look for
 
 ## Methods
 
-### `/rpc/domain` (its_DomainModel)
+### `/rpc/domain` (tpg.model)
 
 | Method | Purpose |
 |--------|---------|
@@ -312,7 +311,7 @@ this incomplete result. The same methods are available over MCP as
 `domain__merge-domain-loqi` and `domain__subtract-domain-loqi`; their schemas and OpenRPC docs
 are generated from the method registry.
 
-### `/rpc/reasoner` (its_Reasoner)
+### `/rpc/reasoner` (tpg.reasoner)
 
 | Method | Purpose |
 |--------|---------|

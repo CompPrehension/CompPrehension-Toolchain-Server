@@ -1,29 +1,29 @@
 package org.vstu.compprehension.toolchain.tools
 
-import its.model.DomainSolvingModel
-import its.model.definition.DomainModel
-import its.model.definition.loqi.DomainLoqiBuilder
-import its.model.definition.loqi.DomainLoqiWriter
-import its.model.definition.loqi.OperatorLoqiBuilder
-import its.model.nodes.DecisionTree
-import its.model.nodes.toJsonMap
-import its.model.nodes.toView
-import its.reasoner.LearningSituation
-import its.reasoner.ReasoningControl
-import its.reasoner.ReasoningException
-import its.reasoner.ReasoningOptions
-import its.reasoner.nodes.DecisionTreeReasoner.Companion.solve
-import its.reasoner.nodes.DecisionTreeTrace
-import its.reasoner.operators.ExpressionQueryManager
-import its.reasoner.utils.branchResultExceptionsEvent
-import its.reasoner.utils.expressionTraceEvent
-import its.reasoner.utils.formatDecisionTreeTrace
-import its.reasoner.utils.formatExpressionTraces
-import its.reasoner.utils.formatPartialDecisionTreeTrace
-import its.reasoner.utils.partialExpressionTraceEvent
-import its.reasoner.utils.partialTraceEvent
-import its.reasoner.utils.traceEvent
-import its.reasoner.utils.variablesEvent
+import tpg.model.DomainSolvingModel
+import tpg.model.definition.DomainModel
+import tpg.model.definition.loqi.DomainLoqiBuilder
+import tpg.model.definition.loqi.DomainLoqiWriter
+import tpg.model.definition.loqi.OperatorLoqiBuilder
+import tpg.model.nodes.DecisionTree
+import tpg.model.nodes.toJsonMap
+import tpg.model.nodes.toView
+import tpg.reasoner.LearningSituation
+import tpg.reasoner.ReasoningControl
+import tpg.reasoner.ReasoningException
+import tpg.reasoner.ReasoningOptions
+import tpg.reasoner.nodes.DecisionTreeReasoner.Companion.solve
+import tpg.reasoner.nodes.DecisionTreeTrace
+import tpg.reasoner.operators.ExpressionQueryManager
+import tpg.reasoner.utils.branchResultExceptionsEvent
+import tpg.reasoner.utils.expressionTraceEvent
+import tpg.reasoner.utils.formatDecisionTreeTrace
+import tpg.reasoner.utils.formatExpressionTraces
+import tpg.reasoner.utils.formatPartialDecisionTreeTrace
+import tpg.reasoner.utils.partialExpressionTraceEvent
+import tpg.reasoner.utils.partialTraceEvent
+import tpg.reasoner.utils.traceEvent
+import tpg.reasoner.utils.variablesEvent
 import org.vstu.compprehension.toolchain.boolOr
 import org.vstu.compprehension.toolchain.child
 import org.vstu.compprehension.toolchain.longOrNull
@@ -44,14 +44,14 @@ import java.io.StringWriter
 import kotlin.system.measureNanoTime
 
 /**
- * Wraps the `its_Reasoner` CLI (`reasoner-cli`) as JSON-RPC methods. The Reasoner already provides
- * structured JSON event builders (see its.reasoner.utils.CliJsonEvents), which are reused here.
+ * Wraps the `tpg.reasoner` CLI (`reasoner-cli`) as JSON-RPC methods. The Reasoner already provides
+ * structured JSON event builders (see tpg.reasoner.utils.CliJsonEvents), which are reused here.
  */
 object ReasonerService {
 
     fun module(): ToolModule = ToolModule(
         route = "/rpc/reasoner",
-        title = "its_Reasoner",
+        title = "tpg.reasoner",
         description = "Runs decision-tree reasoning and LOQI expression queries over a domain model.",
         methods = listOf(reason(), expressionQuery()),
     )
@@ -100,13 +100,13 @@ object ReasonerService {
         lateinit var trace: DecisionTreeTrace
 
         val preparationNanos = measureNanoTime {
-            val model = DomainSolvingModel(dir.toString(), DomainSolvingModel.BuildMethod.LOQI, includeDebugMeta = debug)
-            baseDomain = resolveBaseDomain(model, tag)
-            val specificDomain = StringReader(specificLoqi).use(DomainLoqiBuilder::buildDomain)
-            val situationDomain = baseDomain.copy().apply {
-                addMerge(specificDomain)
-                validateAndThrow()
-            }
+            val model = selectTag(
+                DomainSolvingModel(dir.toString(), DomainSolvingModel.BuildMethod.LOQI, includeDebugMeta = debug)
+                    .validate(debug),
+                tag,
+            )
+            baseDomain = model.domainModel
+            val situationDomain = StringReader(specificLoqi).use { DomainLoqiBuilder.buildSituation(baseDomain, it) }
             decisionTree = if (treeName.isEmpty()) model.decisionTree else model.decisionTree(treeName)
             situation = LearningSituation(situationDomain, solvingContext = model)
         }
@@ -210,7 +210,7 @@ object ReasonerService {
         val situation = buildQuerySituation(call, specificLoqi, tag, debug)
         val expression = OperatorLoqiBuilder.buildExp(queryText)
 
-        lateinit var queryResult: its.reasoner.operators.ExpressionQueryResult
+        lateinit var queryResult: tpg.reasoner.operators.ExpressionQueryResult
         val queryNanos = try {
             measureNanoTime {
                 queryResult = ExpressionQueryManager(situation, control, useEvaluationCache).query(expression, collectTrace, limit)
@@ -260,8 +260,11 @@ object ReasonerService {
             return LearningSituation(specificDomain)
         }
         val dir = call.workspace.materializeDir(modelNode, "model")
-        val model = DomainSolvingModel(dir.toString(), DomainSolvingModel.BuildMethod.LOQI, includeDebugMeta = debug)
-        val situationDomain = resolveBaseDomain(model, tag).copy().apply {
+        val model = selectTag(
+            DomainSolvingModel(dir.toString(), DomainSolvingModel.BuildMethod.LOQI, includeDebugMeta = debug),
+            tag,
+        )
+        val situationDomain = model.domainModel.copy().apply {
             addMerge(specificDomain)
             validateAndThrow()
         }
@@ -308,13 +311,13 @@ object ReasonerService {
         "milliseconds" to Schemas.number(),
     ))
 
-    private fun resolveBaseDomain(model: DomainSolvingModel, tag: String?): DomainModel {
-        if (tag == null) return model.domainModel
+    private fun selectTag(model: DomainSolvingModel, tag: String?): DomainSolvingModel {
+        if (tag == null) return model
         if (!model.tagsData.containsKey(tag)) {
             val known = model.tagsData.keys.sorted().ifEmpty { listOf("<none>") }.joinToString(", ")
             invalidParams("Tag '$tag' not found. Known tags: $known")
         }
-        return model.getMergedTagDomain(tag)
+        return model.forTag(tag)
     }
 
     /**
@@ -331,7 +334,7 @@ object ReasonerService {
     /** 30 days: effectively "no deadline", while keeping the control's interruption checks on. */
     private const val INTERRUPT_ONLY_LIMIT_SECONDS = 30L * 24 * 60 * 60
 
-    private fun objectLoqiText(objectRef: its.model.definition.types.Obj, domainModel: DomainModel): String {
+    private fun objectLoqiText(objectRef: tpg.model.definition.types.Obj, domainModel: DomainModel): String {
         val objectDef = objectRef.findInOrUnknown(domainModel)
         return StringWriter().also { DomainLoqiWriter.saveObject(objectDef, it) }.toString()
     }

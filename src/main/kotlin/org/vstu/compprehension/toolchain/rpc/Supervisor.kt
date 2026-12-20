@@ -60,7 +60,7 @@ data class CallContext(
  *
  *  - A call that cannot get a slot within [Limits.queueWait] fails fast with [RpcErrorCodes.BUSY].
  *  - A call that does not finish within its TTL fails with [RpcErrorCodes.TIMEOUT]; its worker is
- *    interrupted. Toolchains that check interruption (its_Reasoner) stop; others keep running as a
+ *    interrupted. Toolchains that check interruption (tpg.reasoner) stop; others keep running as a
  *    *zombie* until they return on their own.
  *  - Slots are released by the task itself, not by the waiting thread, so a zombie keeps occupying its
  *    slot: the limits always reflect the CPU that is really busy, and zombies cannot pile up without bound.

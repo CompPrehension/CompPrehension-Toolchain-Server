@@ -12,19 +12,18 @@
     <name>CompPrehension Toolchain Server</name>
     <description>
         JSON-RPC HTTP server exposing the CompPrehension command-line toolchains
-        (its_DomainModel, its_Reasoner, meaning_tree) as long-running in-process services.
+        (tpg.model, tpg.reasoner, meaning_tree) as long-running in-process services.
     </description>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <kotlin.version>2.3.21</kotlin.version>
         <kotlin.code.style>official</kotlin.code.style>
-        <kotlin.compiler.jvmTarget>21</kotlin.compiler.jvmTarget>
-        <maven.compiler.release>21</maven.compiler.release>
+        <maven.compiler.release>25</maven.compiler.release>
+        <kotlin.compiler.jvmTarget>${maven.compiler.release}</kotlin.compiler.jvmTarget>
 
         <!-- Versions of the wrapped CompPrehension toolchains (resolved from ~/.m2 or jitpack). -->
-        <its.domainmodel.version>3.0.1</its.domainmodel.version>
-        <its.reasoner.version>3.0.1</its.reasoner.version>
+        <tpg.version>4.0.0</tpg.version>
         <meaningtree.version>1.0-SNAPSHOT</meaningtree.version>
 
         <javalin.version>6.7.0</javalin.version>
@@ -60,8 +59,8 @@
 
         <!-- Wrapped CompPrehension toolchains, called in-process.
              org.vstu.meaningtree:application (below) already bundles self-consistent copies of Jena,
-             commons-lang3 and commons-text, built and tested together by meaning_tree's own release. The its_*
-             toolchains pull their own standalone versions of the same libraries (and Jena drags in a long tail
+             commons-lang3 and commons-text, built and tested together by meaning_tree's own release. The TPG
+             modules pull their own standalone versions of the same libraries (and Jena drags in a long tail
              of its own: gson, caffeine, protobuf, libthrift, titanium-*, ...). If both copies reach the shade
              plugin, it keeps an arbitrary mix of classes per package and the mismatch surfaces as
              NoSuchMethodError at runtime (e.g. Jena's Assembler.general(), or commons-lang3's
@@ -71,9 +70,9 @@
              time application.jar's bundled versions move; excluding the standalone copies here stays correct
              automatically as long as application.jar remains self-contained. -->
         <dependency>
-            <groupId>com.github.CompPrehension</groupId>
-            <artifactId>its_DomainModel</artifactId>
-            <version>${its.domainmodel.version}</version>
+            <groupId>com.github.CompPrehension.tpg</groupId>
+            <artifactId>model</artifactId>
+            <version>${tpg.version}</version>
             <exclusions>
                 <exclusion>
                     <groupId>org.apache.jena</groupId>
@@ -90,9 +89,9 @@
             </exclusions>
         </dependency>
         <dependency>
-            <groupId>com.github.CompPrehension</groupId>
-            <artifactId>its_Reasoner</artifactId>
-            <version>${its.reasoner.version}</version>
+            <groupId>com.github.CompPrehension.tpg</groupId>
+            <artifactId>reasoner</artifactId>
+            <version>${tpg.version}</version>
             <exclusions>
                 <exclusion>
                     <groupId>org.apache.jena</groupId>
@@ -110,7 +109,7 @@
         </dependency>
         <!-- meaning_tree's own fat/shaded jar: java/python/cpp-language, Jena, commons-lang3/text, gson and
              tree-sitter are already merged into its bytecode, but its published POM still lists all of that
-             as ordinary transitive dependencies. We drop them all below (see the its_* exclusions above)
+             as ordinary transitive dependencies. We drop them all below (see the TPG exclusions above)
              so a consuming build never pulls a second, differently versioned copy on top of the embedded one. -->
         <dependency>
             <groupId>org.vstu.meaningtree</groupId>
