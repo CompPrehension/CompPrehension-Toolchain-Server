@@ -140,7 +140,7 @@ its MCP skill and resource lists will be empty.
 ## Run
 
 ```bash
-java -jar target/compph-toolchain-server-0.2.0.jar [PORT]
+java -jar target/compph-toolchain-server-0.2.1.jar [PORT]
 ```
 
 Configuration comes from process environment variables and/or a `.env` file in the working directory

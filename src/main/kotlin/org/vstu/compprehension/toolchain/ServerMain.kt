@@ -24,7 +24,7 @@ import org.vstu.compprehension.toolchain.tools.ReasonerService
 import java.time.Duration
 
 const val SERVER_NAME = "compph-toolchain-server"
-const val SERVER_VERSION = "0.2.0"
+const val SERVER_VERSION = "0.2.1"
 
 private val MODULES: List<ToolModule> = listOf(
     DomainService.module(),
