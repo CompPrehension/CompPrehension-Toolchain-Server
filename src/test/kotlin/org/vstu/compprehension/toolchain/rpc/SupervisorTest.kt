@@ -152,6 +152,8 @@ class SupervisorTest {
 
     @Test
     fun `abandoned call keeps its temporary files until it really stops`() {
+        // Initialize the JDK's temp-directory random generator before starting the short TTL.
+        Files.delete(Files.createTempDirectory("compph-test-"))
         val dir = AtomicReference<Path>()
         val release = AtomicBoolean(false)
         val method = RpcMethod(
